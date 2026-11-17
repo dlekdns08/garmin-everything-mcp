@@ -101,23 +101,23 @@ and FIT parsing, which are not library methods).
 | `garmin_export(start, end, out_dir, metrics)` | Writes one JSONL file per metric (one line per day) to `~/.cache/garmin-everything-mcp/export` with 0.3 s pacing. Read-only against Garmin; redaction applies. Returns a manifest. |
 | `garmin_coverage()` | Live matrix: library version, profile, tools per group, what garmin_mcp covers, what was excluded and why. |
 
-Examples (as the model would call them):
+Examples (as the model would call them; all values below are illustrative, not real data):
 
 ```text
-garmin_daily_range(metric="sleep_score", start="2026-11-11", end="2026-11-17")
--> {"metric":"sleep_score","calls":1,"rows":7,"data":[{"date":"2026-11-11","value":65}, ...]}
+garmin_daily_range(metric="sleep_score", start="2026-01-05", end="2026-01-11")
+-> {"metric":"sleep_score","calls":1,"rows":7,"data":[{"date":"2026-01-05","value":81}, ...]}
 
 garmin_activity_timeseries(activity_id="12345678901", metrics="directHeartRate,directPower", points=100)
--> {"totalPoints":1188,"returnedPoints":100,"columns":["directTimestamp","sumDuration","directHeartRate","directPower"],
-    "units":{"directHeartRate":"bpm","directPower":"watt"},"series":{"directHeartRate":[127,135,...],...}}
+-> {"totalPoints":1500,"returnedPoints":100,"columns":["directTimestamp","sumDuration","directHeartRate","directPower"],
+    "units":{"directHeartRate":"bpm","directPower":"watt"},"series":{"directHeartRate":[142,148,...],...}}
 
-garmin_sleep_detail(date="2026-11-16", include="hrv,skin_temp,breathing")
--> {"summary":{"sleepTimeSeconds":24462,"sleepNeed":{"actual":500,"feedback":"INCREASED",...},"sleepScores":{...}},
-    "hrv":{"hrvData":{"count":86,"returned":120,"values":[[1794746901000,32.0],...]},"avgOvernightHrv":48.0,"hrvStatus":"UNBALANCED"},
-    "skin_temp":{"avgSkinTempDeviationC":0.3},"breathing":{"breathingDisruptionData":{...}}}
+garmin_sleep_detail(date="2026-01-10", include="hrv,skin_temp,breathing")
+-> {"summary":{"sleepTimeSeconds":27000,"sleepNeed":{"actual":480,"feedback":"NONE",...},"sleepScores":{...}},
+    "hrv":{"hrvData":{"count":90,"returned":30,"values":[[1767999600000,55.0],...]},"avgOvernightHrv":57.0,"hrvStatus":"BALANCED"},
+    "skin_temp":{"avgSkinTempDeviationC":-0.2},"breathing":{"breathingDisruptionData":{...}}}
 
-garmin_raw_get(path="/wellness-service/stats/daily/sleep/score/2026-11-11/2026-11-17", jq_path="[*].value")
--> [65,54,48,69,86,73,76]
+garmin_raw_get(path="/wellness-service/stats/daily/sleep/score/2026-01-05/2026-01-11", jq_path="[*].value")
+-> [81,77,84,79,88,75,83]
 ```
 
 Everything else is auto-generated. A few of the 178 extras: `get_sleep_daily`, `get_sleep_stats_weekly`,
