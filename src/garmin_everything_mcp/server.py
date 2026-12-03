@@ -11,10 +11,10 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from . import __version__, registry, tools_extra
+from . import __version__, registry, router, tools_extra
 from .client import GarminSession
 from .config import Settings
-from .results import budget, error_payload, redact, to_json
+from .results import error_payload, finalize, to_json
 from .tools_extra import ServerState
 
 VALID_TRANSPORTS = ("stdio", "streamable-http", "sse")
@@ -27,21 +27,25 @@ def library_version() -> str:
         return "unknown"
 
 
-def make_invoker(session: GarminSession, settings: Settings):
-    """Return the function that executes an auto-generated ToolSpec."""
+def make_executor(session: GarminSession):
+    """Return ``execute(spec, mcp_kwargs) -> raw result`` shared by flat tools and garmin_call."""
+
+    def execute(spec: registry.ToolSpec, kwargs: dict[str, Any]) -> Any:
+        args, kw = registry.bind_call_args(spec, kwargs)
+        if spec.override_fn is not None:
+            return spec.override_fn(session.get(), *args, **kw)
+        return session.call(spec.method, *args, **kw)
+
+    return execute
+
+
+def make_invoker(session: GarminSession, settings: Settings, execute=None):
+    """Return the function that executes an auto-generated ToolSpec and returns JSON text."""
+    execute = execute or make_executor(session)
 
     def invoke(spec: registry.ToolSpec, kwargs: dict[str, Any]) -> str:
         try:
-            args, kw = registry.bind_call_args(spec, kwargs)
-            if spec.override_fn is not None:
-                result = spec.override_fn(session.get(), *args, **kw)
-            else:
-                result = session.call(spec.method, *args, **kw)
-            if not isinstance(result, (dict, list)):
-                result = {"result": result}
-            if settings.redact:
-                result = redact(result)
-            return budget(result, settings.max_bytes)
+            return finalize(execute(spec, kwargs), redact_on=settings.redact, max_bytes=settings.max_bytes)
         except Exception as exc:  # noqa: BLE001 - tools never crash the server
             return to_json(error_payload(exc, tool=spec.name))
 
@@ -64,7 +68,8 @@ def build_app(settings: Settings | None = None, session: GarminSession | None = 
     )
 
     app = FastMCP("Garmin Everything", host=settings.host, port=settings.port)
-    invoke = make_invoker(session, settings)
+    execute = make_executor(session)
+    invoke = make_invoker(session, settings, execute)
     state = ServerState(settings=settings, library_version=library_version())
     state.total_methods = len(infos)
     state.read_methods = sum(1 for i in infos.values() if i.kind == "read")
@@ -76,13 +81,22 @@ def build_app(settings: Settings | None = None, session: GarminSession | None = 
         g = state.groups_total.setdefault(info.group, {"library_read": 0, "library_write": 0})
         g["library_read" if info.kind == "read" else "library_write"] += 1
 
-    for spec in selection.selected:
-        fn = registry.make_tool_function(spec, invoke)
-        ann = ToolAnnotations(readOnlyHint=spec.read_only, destructiveHint=not spec.read_only, openWorldHint=True)
-        app.add_tool(fn, name=spec.name, description=spec.description, annotations=ann, structured_output=False)
-        state.registered_auto.append({"name": spec.name, "group": spec.group, "kind": spec.kind})
+    if settings.profile == "compact":
+        # No flat tools: every selected method is reachable through garmin_call.
+        state.callable_methods = [{"name": s.name, "group": s.group, "kind": s.kind} for s in selection.selected]
+    else:
+        for spec in selection.selected:
+            fn = registry.make_tool_function(spec, invoke)
+            ann = ToolAnnotations(readOnlyHint=spec.read_only, destructiveHint=not spec.read_only, openWorldHint=True)
+            app.add_tool(fn, name=spec.name, description=spec.description, annotations=ann, structured_output=False)
+            state.registered_auto.append({"name": spec.name, "group": spec.group, "kind": spec.kind})
 
     state.registered_extra = tools_extra.register_tools(app, session, settings, state)
+    if settings.profile == "compact":
+        rt = router.Router(selection.selected, infos, selection.excluded, execute,
+                           writes_enabled=settings.writes_enabled)
+        add = tools_extra.make_adder(app, settings, state.registered_router)
+        router.register_router(app, rt, add)
     return app, state
 
 
@@ -93,7 +107,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--host", default=None, help="bind address for HTTP transports (default 127.0.0.1)")
     p.add_argument("--port", type=int, default=None, help="port for HTTP transports (default 8001)")
     p.add_argument("--profile", choices=registry.PROFILES, default=None,
-                   help="extras (default) | all | full (env GARMIN_EVERYTHING_PROFILE)")
+                   help="compact (default: 8 tools + garmin_call router) | extras | all | full "
+                        "(env GARMIN_EVERYTHING_PROFILE)")
     p.add_argument("--version", action="version", version=f"garmin-everything-mcp {__version__}")
     return p.parse_args(argv)
 
@@ -123,16 +138,18 @@ def main(argv: list[str] | None = None) -> None:
         print("Profile 'full' selected but GARMIN_EVERYTHING_WRITES is not set: write tools stay hidden.", file=sys.stderr)
 
     app, state = build_app(settings)
-    n_auto, n_extra = len(state.registered_auto), len(state.registered_extra)
+    n_auto, n_extra, n_router = len(state.registered_auto), len(state.registered_extra), len(state.registered_router)
+    shape = (f"{n_extra} hand-written + {n_router} router tools ({len(state.callable_methods)} methods via garmin_call)"
+             if n_router else f"{n_auto} auto-generated + {n_extra} hand-written tools")
     print(
         f"garmin-everything-mcp {__version__} | garminconnect {state.library_version} | profile={settings.profile} | "
-        f"{n_auto} auto-generated + {n_extra} hand-written tools | redact={'on' if settings.redact else 'off'} | "
+        f"{shape} | redact={'on' if settings.redact else 'off'} | "
         f"tokens={os.getenv('GARMINTOKENS') or '~/.garminconnect'}",
         file=sys.stderr,
     )
     if settings.enabled_tools or settings.disabled_tools:
         known = {s.lower() for s in state.excluded} | {t["name"].lower() for t in state.registered_auto}
-        known |= {n.lower() for n in state.registered_extra}
+        known |= {n.lower() for n in state.registered_extra} | {t["name"].lower() for t in state.callable_methods}
         unknown = sorted({n.lower() for n in settings.enabled_tools | settings.disabled_tools} - known)
         if unknown:
             print(f"Tool filter: name(s) not found and ignored: {', '.join(unknown)}", file=sys.stderr)

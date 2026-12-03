@@ -17,7 +17,8 @@ from typing import Any, Callable
 
 from .config import Settings
 from .pathsel import pick_fields, resolve
-from .results import budget, error_payload, redact, to_json
+from .registry import PROFILES
+from .results import error_payload, finalize, redact, to_json
 
 PACING_SECONDS = 0.3
 CHUNK_DAYS = 28          # safe window for Garmin's daily stats endpoints
@@ -121,8 +122,14 @@ class ServerState:
     wrapped_by_garmin_mcp: int = 0
     registered_auto: list[dict[str, str]] = field(default_factory=list)   # {name, group, kind}
     registered_extra: list[str] = field(default_factory=list)
+    registered_router: list[str] = field(default_factory=list)            # compact profile only
+    callable_methods: list[dict[str, str]] = field(default_factory=list)  # reachable via garmin_call
     excluded: dict[str, str] = field(default_factory=dict)
     groups_total: dict[str, dict[str, int]] = field(default_factory=dict)
+
+    @property
+    def router_available(self) -> bool:
+        return bool(self.registered_router)
 
 
 # --------------------------------------------------------------------------
@@ -168,34 +175,39 @@ def load_catalog() -> list[dict[str, Any]]:
 # --------------------------------------------------------------------------
 
 
-def register_tools(app: Any, session: Any, settings: Settings, state: ServerState) -> list[str]:
-    """Register the hand-written tools on ``app``. Returns their names."""
+def make_adder(app: Any, settings: Settings, names: list[str]) -> Callable[..., None]:
+    """Return ``add(fn)``: wraps ``fn`` so it never raises, applies the result pipeline,
+    registers it as a read-only tool under ``fn.__name__`` and records the name."""
+    import inspect
+
     from mcp.types import ToolAnnotations
 
-    names: list[str] = []
     ro = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True)
-
-    def finish(result: Any) -> str:
-        if settings.redact:
-            result = redact(result)
-        return budget(result, settings.max_bytes)
 
     def guarded(fn: Callable[..., Any]) -> Callable[..., str]:
         def wrapper(**kwargs: Any) -> str:
             try:
-                return finish(fn(**kwargs))
+                return finalize(fn(**kwargs), redact_on=settings.redact, max_bytes=settings.max_bytes)
             except Exception as exc:  # noqa: BLE001 - tools never crash the server
                 return to_json(error_payload(exc, tool=fn.__name__))
         wrapper.__name__ = fn.__name__
         wrapper.__doc__ = fn.__doc__
-        import inspect
         wrapper.__signature__ = inspect.signature(fn)  # type: ignore[attr-defined]
         wrapper.__annotations__ = dict(getattr(fn, "__annotations__", {}))
         return wrapper
 
     def add(fn: Callable[..., Any]) -> None:
-        app.add_tool(guarded(fn), name=fn.__name__, description=fn.__doc__, annotations=ro, structured_output=False)
+        app.add_tool(guarded(fn), name=fn.__name__, description=inspect.cleandoc(fn.__doc__ or ""),
+                     annotations=ro, structured_output=False)
         names.append(fn.__name__)
+
+    return add
+
+
+def register_tools(app: Any, session: Any, settings: Settings, state: ServerState) -> list[str]:
+    """Register the hand-written tools on ``app``. Returns their names."""
+    names: list[str] = []
+    add = make_adder(app, settings, names)
 
     # ---- garmin_raw_get --------------------------------------------------
     def garmin_raw_get(path: str, params: dict[str, Any] | None = None, fields: str | None = None,
@@ -291,18 +303,23 @@ def register_tools(app: Any, session: Any, settings: Settings, state: ServerStat
 
     # ---- garmin_coverage -------------------------------------------------
     def garmin_coverage() -> Any:
-        """Live coverage matrix: library version, active profile, how many tools are registered per
-        group, what garmin_mcp already covers, and what was excluded and why."""
+        """Live coverage matrix: library version, active profile, whether the garmin_call router is
+        available, how many tools are registered per group, what garmin_mcp already covers, and
+        what was excluded and why."""
         per_group: dict[str, dict[str, int]] = {}
         for t in state.registered_auto:
             g = per_group.setdefault(t["group"], {"registered": 0})
             g["registered"] += 1
+        for t in state.callable_methods:
+            g = per_group.setdefault(t["group"], {"registered": 0})
+            g["callable"] = g.get("callable", 0) + 1
         for g, totals in state.groups_total.items():
             per_group.setdefault(g, {"registered": 0}).update(totals)
         return {
             "server": "garmin-everything-mcp",
             "garminconnect_version": state.library_version,
             "profile": state.settings.profile,
+            "profiles": list(PROFILES),
             "writes_enabled": state.settings.writes_enabled,
             "redact": state.settings.redact,
             "max_bytes": state.settings.max_bytes,
@@ -310,9 +327,17 @@ def register_tools(app: Any, session: Any, settings: Settings, state: ServerStat
             "library_read_methods": state.read_methods,
             "library_write_methods": state.write_methods,
             "wrapped_by_garmin_mcp": state.wrapped_by_garmin_mcp,
-            "tools_registered": len(state.registered_auto) + len(state.registered_extra),
+            "tools_registered": len(state.registered_auto) + len(state.registered_extra) + len(state.registered_router),
             "auto_generated_tools": len(state.registered_auto),
             "hand_written_tools": state.registered_extra,
+            "router": {
+                "available": state.router_available,
+                "tools": state.registered_router,
+                "callable_methods": len(state.callable_methods),
+                "hint": ("Use garmin_methods(search=) to find a method, garmin_describe(method) for its parameters, "
+                         "garmin_call(method, args=) to run it." if state.router_available else
+                         "Not registered in this profile; set GARMIN_EVERYTHING_PROFILE=compact for the router."),
+            },
             "per_group": dict(sorted(per_group.items())),
             "skipped_methods": state.skipped,
             "excluded_count": len(state.excluded),

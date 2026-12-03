@@ -100,6 +100,15 @@ def budget(obj: Any, max_bytes: int = DEFAULT_MAX_BYTES) -> str:
     return text
 
 
+def finalize(obj: Any, *, redact_on: bool = True, max_bytes: int = DEFAULT_MAX_BYTES) -> str:
+    """The common tail of every tool: redact, then serialise within the size budget."""
+    if not isinstance(obj, (dict, list)):
+        obj = {"result": obj}
+    if redact_on:
+        obj = redact(obj)
+    return budget(obj, max_bytes)
+
+
 # --------------------------------------------------------------------------
 # Errors
 # --------------------------------------------------------------------------

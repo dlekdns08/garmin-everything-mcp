@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
-from .registry import PROFILES
+from .registry import DEFAULT_PROFILE, PROFILES
 from .results import DEFAULT_MAX_BYTES
 
 
@@ -21,7 +21,7 @@ def _flag(value: str | None, default: bool) -> bool:
 
 @dataclass
 class Settings:
-    profile: str = "extras"
+    profile: str = DEFAULT_PROFILE
     writes_enabled: bool = False
     redact: bool = True
     max_bytes: int = DEFAULT_MAX_BYTES
@@ -36,7 +36,7 @@ class Settings:
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "Settings":
         env = os.environ if env is None else env
-        profile = (env.get("GARMIN_EVERYTHING_PROFILE") or "extras").strip().lower()
+        profile = (env.get("GARMIN_EVERYTHING_PROFILE") or DEFAULT_PROFILE).strip().lower()
         if profile not in PROFILES:
             raise ValueError(f"GARMIN_EVERYTHING_PROFILE={profile!r}; expected one of {', '.join(PROFILES)}")
         try:
