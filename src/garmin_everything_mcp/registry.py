@@ -4,7 +4,8 @@ Introspects ``garminconnect.Garmin`` and builds one MCP tool per public method:
 
 * tool name   = method name
 * parameters  = from the method signature (type hints, defaults)
-* description = first docstring paragraph + the signature
+* description = first docstring sentence (+ the signature only when the
+                schema cannot express every parameter)
 * kind        = READ or WRITE by name prefix
 * group       = a coarse topic tag by name heuristics
 
@@ -134,6 +135,7 @@ class MethodInfo:
     skip_reason: str | None = None
     params: list[ParamSpec] = field(default_factory=list)
     full_doc: str = ""
+    schema_complete: bool = True   # False when the signature has *args the schema cannot express
 
 
 @dataclass
@@ -178,6 +180,27 @@ def first_doc_paragraph(doc: str | None) -> str:
     text = inspect.cleandoc(doc)
     para = text.split("\n\n", 1)[0]
     return " ".join(line.strip() for line in para.splitlines()).strip()
+
+
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z`(\[])")
+_ABBREVIATIONS = ("e.g.", "i.e.", "etc.", "vs.")
+
+
+def first_sentence(text: str) -> str:
+    """First sentence of a paragraph; abbreviation-aware; keeps a trailing period."""
+    text = " ".join(text.split())
+    if not text:
+        return ""
+    pos = 0
+    while True:
+        m = _SENTENCE_END.search(text, pos)
+        if not m:
+            return text
+        head = text[:m.start()]
+        if head.lower().endswith(_ABBREVIATIONS):
+            pos = m.end()
+            continue
+        return head
 
 
 def _is_bytes_return(ann: Any) -> bool:
@@ -364,8 +387,12 @@ def introspect(cls: type) -> dict[str, MethodInfo]:
         skip = SKIP.get(name)
         if skip is None and returns_bytes and name not in OVERRIDES:
             skip = "returns bytes (use the download override if available)"
+        schema_complete = True
         try:
             params = build_params(member)
+            schema_complete = not any(
+                p.kind is inspect.Parameter.VAR_POSITIONAL for p in inspect.signature(member).parameters.values()
+            )
         except Exception as exc:  # pragma: no cover - defensive
             params = []
             skip = skip or f"unsupported signature: {exc}"
@@ -379,16 +406,26 @@ def introspect(cls: type) -> dict[str, MethodInfo]:
             skip_reason=skip,
             params=params,
             full_doc=inspect.getdoc(member) or "",
+            schema_complete=schema_complete,
         )
     return dict(sorted(infos.items()))
 
 
+WRITE_TAG = "[WRITE: modifies your Garmin account]"
+
+
 def describe(info: MethodInfo) -> str:
-    tag = "[read-only]" if info.kind == "read" else "[WRITE: modifies your Garmin account]"
-    doc = info.doc or f"Call garminconnect.Garmin.{info.name}."
-    parts = [f"{tag} {doc}", f"Signature: {info.signature}"]
-    if any(p.description for p in info.params):
-        parts.append("Dates are YYYY-MM-DD.")
+    """Tool description for a flat profile: short on purpose, every tool costs context.
+
+    Read-only-ness travels in the MCP ``readOnlyHint`` annotation, parameters
+    (types, defaults, date hints) travel in the input schema, so the text only
+    carries the first docstring sentence, a WRITE warning for write methods,
+    and the signature when the schema cannot express it (``*args``).
+    """
+    doc = first_sentence(info.doc) or f"Call garminconnect.Garmin.{info.name}."
+    parts = [f"{WRITE_TAG} {doc}" if info.kind == "write" else doc]
+    if not info.schema_complete:
+        parts.append(f"Signature: {info.signature}")
     return "\n".join(parts)
 
 
@@ -400,6 +437,7 @@ def build_specs(cls: type, infos: dict[str, MethodInfo] | None = None) -> list[T
         override = OVERRIDES.get(name)
         if override is not None:
             odoc = inspect.cleandoc(override.__doc__) if override.__doc__ else describe(info)
+            odoc = odoc.removeprefix("[read-only] ")
             specs.append(ToolSpec(
                 name=name, method=name, kind=info.kind, group=info.group,
                 description=odoc, params=build_override_params(override), overridden=True, override_fn=override,

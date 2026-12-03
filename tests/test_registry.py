@@ -25,15 +25,32 @@ def test_kind_and_group_classification():
     assert R.classify_group("get_stats") == "other"
 
 
-def test_description_uses_first_paragraph_and_signature(fake_garmin):
+def test_description_is_first_sentence_without_signature(fake_garmin):
     infos = R.introspect(type(fake_garmin))
     desc = infos["get_sleep_data"]
     assert desc.doc == "Return sleep data for a date."
+    assert desc.full_doc.startswith("Return sleep data for a date.\n\nLonger description")
     text = R.describe(desc)
-    assert text.startswith("[read-only] Return sleep data for a date.")
-    assert "Signature: get_sleep_data(cdate: str)" in text
-    assert "YYYY-MM-DD" in text
-    assert "[WRITE" in R.describe(infos["add_weigh_in"])
+    assert text == "Return sleep data for a date."        # no tag, no Signature line, no dates footer
+    assert R.describe(infos["add_weigh_in"]) == "[WRITE: modifies your Garmin account] Add a weigh-in."
+    # the signature is only spelled out when the schema cannot express it (*args)
+    desc.schema_complete = False
+    assert "Signature: get_sleep_data(cdate: str)" in R.describe(desc)
+    # overrides lose the legacy [read-only] prefix too
+    specs = {s.name: s for s in R.build_specs(type(fake_garmin))}
+    assert specs["download_activity"].description.startswith("Download an activity file")
+    assert specs["get_full_name"].doc.startswith("Return the account's full name.")
+
+
+def test_first_sentence():
+    fs = R.first_sentence
+    assert fs("Return sleep data for a date. Longer text here.") == "Return sleep data for a date."
+    assert fs("Create gear (e.g. a pair of shoes) and return it. More.") == "Create gear (e.g. a pair of shoes) and return it."
+    assert fs("Delete the weigh-ins on 'cdate' (all only with `delete_all=True`). Includes option X.") == \
+        "Delete the weigh-ins on 'cdate' (all only with `delete_all=True`)."
+    assert fs("GET /usersummary-service/stats/heartRate/daily/{start}/{end}.") == "GET /usersummary-service/stats/heartRate/daily/{start}/{end}."
+    assert fs("Return v2.1 data from the api.garmin.com host. Next.") == "Return v2.1 data from the api.garmin.com host."
+    assert fs("No period here") == "No period here" and fs("") == ""
 
 
 def test_param_mapping(fake_garmin):
