@@ -248,51 +248,52 @@ def register_tools(app: Any, session: Any, settings: Settings, state: ServerStat
 
     # ---- garmin_activity_timeseries --------------------------------------
     def garmin_activity_timeseries(activity_id: str, metrics: str = "directHeartRate,directSpeed,directPower",
-                                   points: int = 200) -> Any:
+                                   points: int = 200, fresh: bool = False) -> Any:
         """Downsampled per-second metrics of an activity as compact columnar JSON (turns ~1 MB
         into a few KB). `metrics` is a comma list of metricDescriptor keys (directHeartRate,
         directSpeed, directPower, directRunCadence, directElevation, directLatitude,
         directLongitude, directBodyBattery, directVerticalOscillation, directGroundContactTime,
         directStrideLength, directPerformanceCondition, directGradeAdjustedSpeed, ...) or 'all'.
-        Timestamps (directTimestamp ms, sumDuration s) are always included."""
-        details = session.call("get_activity_details", str(activity_id))
+        Timestamps (directTimestamp ms, sumDuration s) are always included. `fresh` bypasses the cache."""
+        details = session.call("get_activity_details", str(activity_id), fresh=fresh)
         return shape_timeseries(details, metrics, points, activity_id)
     add(garmin_activity_timeseries)
 
     # ---- garmin_sleep_detail ---------------------------------------------
     def garmin_sleep_detail(date: str, include: str = "levels,hrv,movement,breathing,skin_temp,body_battery",
-                            points: int = 120) -> Any:
+                            points: int = 120, fresh: bool = False) -> Any:
         """Rich sleep detail for a night (date YYYY-MM-DD = wake-up day): sleep scores, sleep need,
         naps, skin-temperature deviation, breathing disruptions, HRV series, movement, restless
         moments, body battery, heart rate, stress, respiration. `include` is a comma list of
         sections: levels,hrv,movement,breathing,skin_temp,body_battery,heart_rate,stress,
-        respiration,spo2,naps,all. Series are downsampled to `points`."""
-        payload = session.call("get_sleep_data", date)
+        respiration,spo2,naps,all. Series are downsampled to `points`. `fresh` bypasses the cache."""
+        payload = session.call("get_sleep_data", date, fresh=fresh)
         naps = None
         if "naps" in include or include.strip() == "all":
             try:
-                naps = session.call("get_naps", date)
+                naps = session.call("get_naps", date, fresh=fresh)
             except Exception as exc:  # noqa: BLE001
                 naps = {"error": str(exc)}
         return shape_sleep(payload, include, points, naps)
     add(garmin_sleep_detail)
 
     # ---- garmin_daily_range ----------------------------------------------
-    def garmin_daily_range(metric: str, start: str, end: str) -> Any:
+    def garmin_daily_range(metric: str, start: str, end: str, fresh: bool = False) -> Any:
         """One compact row per day (or week/month) for a metric over a date range. metric is one of:
         sleep_score, sleep, body_battery, resting_hr, stress, steps, steps_monthly, floors,
         hydration, respiration, intensity_minutes, hrv, calories_weekly, vo2max_weekly, weight.
         Dates YYYY-MM-DD, max 400 days. Uses the verified range endpoints so it costs 1-15 calls
-        instead of one call per day."""
-        return daily_range(session, metric, start, end)
+        instead of one call per day. `fresh` bypasses the cache."""
+        return daily_range(session, metric, start, end, fresh=fresh)
     add(garmin_daily_range)
 
     # ---- garmin_intraday -------------------------------------------------
-    def garmin_intraday(date: str, kind: str = "heart_rate", points: int = 288) -> Any:
+    def garmin_intraday(date: str, kind: str = "heart_rate", points: int = 288, fresh: bool = False) -> Any:
         """Intraday series for one day (YYYY-MM-DD), downsampled to `points`. kind: heart_rate
         (2-min bpm), steps_epochs (15-min steps + activity level), movement, respiration, stress
-        (+ body battery), body_battery, spo2. Scalars in the payload are returned as `summary`."""
-        return intraday(session, date, kind, points)
+        (+ body battery), body_battery, spo2. Scalars in the payload are returned as `summary`.
+        `fresh` bypasses the cache."""
+        return intraday(session, date, kind, points, fresh=fresh)
     add(garmin_intraday)
 
     # ---- garmin_export ---------------------------------------------------
@@ -329,6 +330,7 @@ def register_tools(app: Any, session: Any, settings: Settings, state: ServerStat
             "redact": state.settings.redact,
             "compact": state.settings.compact,
             "max_bytes": state.settings.max_bytes,
+            "cache": session.cache.stats() if getattr(session, "cache", None) is not None else {"enabled": False},
             "library_methods": state.total_methods,
             "library_read_methods": state.read_methods,
             "library_write_methods": state.write_methods,
@@ -494,14 +496,14 @@ def range_requests(metric: str, start: str, end: str) -> list[tuple[str, dict[st
     return [(spec["path"].format(start=s.isoformat(), end=e.isoformat()), params)]
 
 
-def daily_range(session: Any, metric: str, start: str, end: str) -> dict[str, Any]:
+def daily_range(session: Any, metric: str, start: str, end: str, fresh: bool = False) -> dict[str, Any]:
     calls = range_requests(metric, start, end)
     rows: dict[str, dict[str, Any]] = {}
     unkeyed: list[dict[str, Any]] = []
     for i, (path, params) in enumerate(calls):
         if i:
             time.sleep(PACING_SECONDS)
-        payload = session.connectapi(path, **({"params": params} if params else {}))
+        payload = session.connectapi(path, fresh=fresh, **({"params": params} if params else {}))
         for row in rows_from(payload):
             key = str(row.get("date"))
             if row.get("date") is None:
@@ -544,12 +546,12 @@ def shape_intraday(payload: Any, points: int, series_min: int = 8) -> dict[str, 
     return {"summary": summary, "series": series}
 
 
-def intraday(session: Any, date: str, kind: str, points: int) -> dict[str, Any]:
+def intraday(session: Any, date: str, kind: str, points: int, fresh: bool = False) -> dict[str, Any]:
     if kind not in INTRADAY_KINDS:
         raise ValueError(f"unknown kind {kind!r}; choose one of {', '.join(INTRADAY_KINDS)}")
     method, argf = INTRADAY_KINDS[kind]
     args, kwargs = argf(date)
-    payload = session.call(method, *args, **kwargs)
+    payload = session.call(method, *args, fresh=fresh, **kwargs)
     out = {"date": date, "kind": kind, "method": method}
     out.update(shape_intraday(payload, points))
     return out

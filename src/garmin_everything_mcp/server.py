@@ -12,6 +12,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from . import __version__, registry, router, tools_extra
+from .cache import TTLCache
 from .client import GarminSession
 from .config import Settings
 from .results import error_payload, finalize, to_json
@@ -30,11 +31,11 @@ def library_version() -> str:
 def make_executor(session: GarminSession):
     """Return ``execute(spec, mcp_kwargs) -> raw result`` shared by flat tools and garmin_call."""
 
-    def execute(spec: registry.ToolSpec, kwargs: dict[str, Any]) -> Any:
+    def execute(spec: registry.ToolSpec, kwargs: dict[str, Any], fresh: bool = False) -> Any:
         args, kw = registry.bind_call_args(spec, kwargs)
         if spec.override_fn is not None:
-            return spec.override_fn(session.get(), *args, **kw)
-        return session.call(spec.method, *args, **kw)
+            return spec.override_fn(session.get(), *args, **kw)   # downloads: never cached
+        return session.call(spec.method, *args, fresh=fresh, **kw)
 
     return execute
 
@@ -58,6 +59,8 @@ def build_app(settings: Settings | None = None, session: GarminSession | None = 
     """Create the FastMCP app with all tools registered. Pure apart from imports."""
     settings = settings or Settings.from_env()
     session = session or GarminSession()
+    if session.cache is None:
+        session.cache = TTLCache(ttl=settings.cache_ttl)
     if garmin_cls is None:
         from garminconnect import Garmin as garmin_cls  # noqa: N813
 

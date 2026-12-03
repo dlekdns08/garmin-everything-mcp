@@ -23,7 +23,7 @@ from .pathsel import pick_fields, resolve
 
 ROUTER_TOOLS = ("garmin_methods", "garmin_describe", "garmin_call")
 
-Executor = Callable[[registry.ToolSpec, dict[str, Any]], Any]
+Executor = Callable[..., Any]   # execute(spec, kwargs, fresh=False) -> raw result
 
 
 class Router:
@@ -92,7 +92,7 @@ class Router:
 
     # -- garmin_call ---------------------------------------------------------
     def call(self, method: str, args: dict[str, Any] | None = None, fields: str | None = None,
-             jq_path: str | None = None) -> Any:
+             jq_path: str | None = None, fresh: bool = False) -> Any:
         name = (method or "").strip()
         spec = self.specs.get(name)
         if spec is None:
@@ -106,7 +106,7 @@ class Router:
         problems = registry.validate_args(spec, args)
         if problems:
             raise ValueError(f"{name}({registry.param_signature(spec.params)}): " + "; ".join(problems))
-        result = self.execute(spec, args)
+        result = self.execute(spec, args, fresh=fresh)
         result = resolve(result, jq_path)
         return pick_fields(result, fields)
 
@@ -134,11 +134,12 @@ def register_router(app: Any, router: Router, add: Callable[..., None]) -> list[
         return router.describe(method)
 
     def garmin_call(method: str, args: dict[str, Any] | None = None, fields: str | None = None,
-                    jq_path: str | None = None) -> Any:
+                    jq_path: str | None = None, fresh: bool = False) -> Any:
         """Call any garminconnect method by name with `args` as a JSON object (see garmin_methods /
         garmin_describe). Same redaction and size budget as every other tool; `fields` keeps only the
-        listed top-level keys, `jq_path` picks a sub-tree (a.b[0].c, items[*].value, items[0:5])."""
-        return router.call(method, args, fields, jq_path)
+        listed top-level keys, `jq_path` picks a sub-tree (a.b[0].c, items[*].value, items[0:5]).
+        Read results are cached for a few minutes; `fresh=true` forces a new request."""
+        return router.call(method, args, fields, jq_path, fresh)
 
     add(garmin_methods, compact=False)
     add(garmin_describe, compact=False)

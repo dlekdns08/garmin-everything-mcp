@@ -21,6 +21,9 @@ import sys
 import threading
 from typing import Any, Callable
 
+from .cache import MISS, TTLCache, make_key
+from .registry import classify_kind
+
 DEFAULT_CALL_TIMEOUT = 90.0
 AUTH_HELP = (
     "No usable Garmin tokens. Authenticate once with "
@@ -81,12 +84,14 @@ def _default_factory() -> Any:
 class GarminSession:
     """Owns the Garmin client; logs in lazily on first use under a lock."""
 
-    def __init__(self, factory: Callable[[], Any] | None = None, timeout: float | None = None):
+    def __init__(self, factory: Callable[[], Any] | None = None, timeout: float | None = None,
+                 cache: TTLCache | None = None):
         self._factory = factory or _default_factory
         self._timeout = call_timeout() if timeout is None else timeout
         self._lock = threading.RLock()
         self._client: Any = None
         self._login_error: BaseException | None = None
+        self.cache: TTLCache | None = cache
 
     # -- login ---------------------------------------------------------------
     @property
@@ -115,8 +120,27 @@ class GarminSession:
         return quote(name or "", safe="")
 
     # -- calls ---------------------------------------------------------------
-    def call(self, method: str, *args: Any, **kwargs: Any) -> Any:
-        """Call ``method`` on the client, bounded by the configured timeout."""
+    def call(self, method: str, *args: Any, fresh: bool = False, **kwargs: Any) -> Any:
+        """Call ``method`` on the client, bounded by the configured timeout.
+
+        Read calls are served from the TTL cache when one is attached (``fresh=True``
+        bypasses and refreshes the entry); write calls clear the whole cache.
+        """
+        cache = self.cache
+        is_read = classify_kind(method) == "read"
+        key = make_key(method, args, kwargs) if cache is not None and is_read else None
+        if key is not None and not fresh:
+            hit = cache.get(key)
+            if hit is not MISS:
+                return hit
+        result = self._call_uncached(method, *args, **kwargs)
+        if key is not None:
+            cache.set(key, result)
+        elif cache is not None and not is_read:
+            cache.clear()
+        return result
+
+    def _call_uncached(self, method: str, *args: Any, **kwargs: Any) -> Any:
         client = self.get()
         fn = getattr(client, method)
         if not self._timeout:
@@ -138,5 +162,5 @@ class GarminSession:
             raise outcome["error"]
         return outcome.get("value")
 
-    def connectapi(self, path: str, **kwargs: Any) -> Any:
-        return self.call("connectapi", path, **kwargs)
+    def connectapi(self, path: str, fresh: bool = False, **kwargs: Any) -> Any:
+        return self.call("connectapi", path, fresh=fresh, **kwargs)
