@@ -9,20 +9,33 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .config import Settings
 from .pathsel import pick_fields, resolve
 from .registry import PROFILES
 from .results import error_payload, finalize, redact, to_json
 
-PACING_SECONDS = 0.3
+PACING_SECONDS = 0.3     # export only: per worker, between its own requests
 CHUNK_DAYS = 28          # safe window for Garmin's daily stats endpoints
 MAX_RANGE_DAYS = 400
+MAX_WORKERS = 4          # concurrent GETs; garminconnect's client pools connections and locks token refresh
+
+
+def _pmap(fn: Callable[[Any], Any], items: list[Any], workers: int = MAX_WORKERS) -> Iterator[Any]:
+    """Order-preserving parallel map (streams results as they complete); inline for a single item."""
+    if len(items) <= 1:
+        for x in items:
+            yield fn(x)
+        return
+    with ThreadPoolExecutor(max_workers=min(workers, len(items)), thread_name_prefix="garmin-fetch") as pool:
+        yield from pool.map(fn, items)
 
 
 # --------------------------------------------------------------------------
@@ -500,10 +513,12 @@ def daily_range(session: Any, metric: str, start: str, end: str, fresh: bool = F
     calls = range_requests(metric, start, end)
     rows: dict[str, dict[str, Any]] = {}
     unkeyed: list[dict[str, Any]] = []
-    for i, (path, params) in enumerate(calls):
-        if i:
-            time.sleep(PACING_SECONDS)
-        payload = session.connectapi(path, fresh=fresh, **({"params": params} if params else {}))
+
+    def fetch(call: tuple[str, dict[str, Any] | None]) -> Any:
+        path, params = call
+        return session.connectapi(path, fresh=fresh, **({"params": params} if params else {}))
+
+    for payload in _pmap(fetch, calls):          # chunks fetched concurrently, merged in order
         for row in rows_from(payload):
             key = str(row.get("date"))
             if row.get("date") is None:
@@ -587,21 +602,32 @@ def export(session: Any, settings: Settings, start: str, end: str, out_dir: str 
     manifest: dict[str, Any] = {"out_dir": str(base), "start": start, "end": end, "days": len(days), "files": []}
     t0 = time.time()
     calls = 0
+    worker_state = threading.local()      # per-worker pacing: each thread sleeps between *its own* requests
+
+    def paced_call(method: str, args: tuple[Any, ...]) -> Any:
+        if getattr(worker_state, "busy", False) and pacing:
+            time.sleep(pacing)
+        worker_state.busy = True
+        return session.call(method, *args)
+
     for metric in wanted:
         method, argf = EXPORT_METRICS[metric]
         path = base / f"{metric}.jsonl"
         errors: list[dict[str, str]] = []
         written = 0
+
+        def fetch(day: dt.date, method: str = method, argf: Callable[[str], tuple[Any, ...]] = argf) -> tuple[str, Any, str | None]:
+            d = day.isoformat()
+            try:
+                return d, paced_call(method, argf(d)), None
+            except Exception as exc:  # noqa: BLE001
+                return d, None, str(exc)
+
         with path.open("w", encoding="utf-8") as fh:
-            for day in days:
-                d = day.isoformat()
-                if calls:
-                    time.sleep(pacing)
+            for d, data, err in _pmap(fetch, days):   # concurrent fetch, written in date order
                 calls += 1
-                try:
-                    data = session.call(method, *argf(d))
-                except Exception as exc:  # noqa: BLE001
-                    errors.append({"date": d, "error": str(exc)})
+                if err is not None:
+                    errors.append({"date": d, "error": err})
                     continue
                 if settings.redact:
                     data = redact(data)

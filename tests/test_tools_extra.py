@@ -132,3 +132,66 @@ def test_catalog_loads_and_searches():
     entries = T.load_catalog()
     assert any(e["verified"] and "sleep/score" in e["path"] for e in entries)
     assert any(not e["verified"] and e.get("method") == "get_naps" for e in entries)
+
+
+def test_daily_range_fetches_chunks_concurrently_in_order(session, fake_garmin):
+    import threading
+    import time as _t
+
+    seen: list[str] = []
+    active = {"n": 0, "max": 0}
+    lock = threading.Lock()
+
+    def connectapi(path, **kw):
+        with lock:
+            active["n"] += 1
+            active["max"] = max(active["max"], active["n"])
+            seen.append(threading.current_thread().name)
+        # later chunks answer faster, so completion order is the reverse of request order
+        _t.sleep(0.25 if path.endswith("/2026-01-28") else 0.05)
+        with lock:
+            active["n"] -= 1
+        return [{"calendarDate": path.rsplit("/", 1)[-1], "value": 1}]
+
+    fake_garmin.connectapi = connectapi
+    t0 = _t.time()
+    out = T.daily_range(session, "sleep_score", "2026-01-01", "2026-03-01")   # 3 chunks of 28 days
+    elapsed = _t.time() - t0
+    assert out["calls"] == 3 and [r["date"] for r in out["data"]] == ["2026-01-28", "2026-02-25", "2026-03-01"]
+    assert active["max"] >= 2 and elapsed < 0.6          # ran in parallel (sequential would be >= 0.35 + pacing)
+    assert len(set(seen)) >= 2                            # more than one worker thread
+
+
+def test_export_is_concurrent_but_written_in_date_order(session, fake_garmin, settings, tmp_path):
+    import threading
+    import time as _t
+
+    threads: set[str] = set()
+
+    def get_sleep_data(cdate):
+        threads.add(threading.current_thread().name)
+        _t.sleep(0.2 if cdate.endswith("01") else 0.01)   # first day is slowest
+        if cdate.endswith("03"):
+            raise RuntimeError("HTTP 404")
+        return {"d": cdate}
+
+    fake_garmin.get_sleep_data = get_sleep_data
+    t0 = _t.time()
+    manifest = T.export(session, settings, "2026-01-01", "2026-01-06", str(tmp_path), "sleep", pacing=0)
+    elapsed = _t.time() - t0
+    f = manifest["files"][0]
+    assert f["days_written"] == 5 and f["error_count"] == 1 and f["errors"][0]["date"] == "2026-01-03"
+    dates = [json.loads(l)["date"] for l in (tmp_path / "sleep.jsonl").read_text().splitlines()]
+    assert dates == ["2026-01-01", "2026-01-02", "2026-01-04", "2026-01-05", "2026-01-06"]
+    assert manifest["calls"] == 6 and len(threads) >= 2 and elapsed < 0.5
+
+
+def test_export_pacing_is_per_worker(session, fake_garmin, settings, tmp_path):
+    import time as _t
+
+    fake_garmin.get_sleep_data = lambda cdate: {"d": cdate}
+    t0 = _t.time()
+    T.export(session, settings, "2026-01-01", "2026-01-08", str(tmp_path), "sleep", pacing=0.1)   # 8 days, 4 workers
+    elapsed = _t.time() - t0
+    # sequential pacing would be 7 * 0.1 = 0.7 s; 4 workers each pace their own 2 calls -> ~0.1 s
+    assert 0.08 <= elapsed < 0.45
