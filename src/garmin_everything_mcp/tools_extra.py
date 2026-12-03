@@ -184,10 +184,12 @@ def make_adder(app: Any, settings: Settings, names: list[str]) -> Callable[..., 
 
     ro = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True)
 
-    def guarded(fn: Callable[..., Any]) -> Callable[..., str]:
+    def guarded(fn: Callable[..., Any], compact: bool, keep_uuids: bool | Callable[[dict[str, Any]], bool]) -> Callable[..., str]:
         def wrapper(**kwargs: Any) -> str:
             try:
-                return finalize(fn(**kwargs), redact_on=settings.redact, max_bytes=settings.max_bytes)
+                keep = keep_uuids(kwargs) if callable(keep_uuids) else keep_uuids
+                return finalize(fn(**kwargs), redact_on=settings.redact, compact_on=settings.compact and compact,
+                                keep_uuids=keep, max_bytes=settings.max_bytes)
             except Exception as exc:  # noqa: BLE001 - tools never crash the server
                 return to_json(error_payload(exc, tool=fn.__name__))
         wrapper.__name__ = fn.__name__
@@ -196,8 +198,11 @@ def make_adder(app: Any, settings: Settings, names: list[str]) -> Callable[..., 
         wrapper.__annotations__ = dict(getattr(fn, "__annotations__", {}))
         return wrapper
 
-    def add(fn: Callable[..., Any]) -> None:
-        app.add_tool(guarded(fn), name=fn.__name__, description=inspect.cleandoc(fn.__doc__ or ""),
+    def add(fn: Callable[..., Any], *, compact: bool = True,
+            keep_uuids: bool | Callable[[dict[str, Any]], bool] = False) -> None:
+        """``compact=False`` for hand-shaped metadata (method tables, catalog); ``keep_uuids`` may be a
+        predicate over the call kwargs for tools whose UUID-sensitivity depends on the arguments."""
+        app.add_tool(guarded(fn, compact, keep_uuids), name=fn.__name__, description=inspect.cleandoc(fn.__doc__ or ""),
                      annotations=ro, structured_output=False)
         names.append(fn.__name__)
 
@@ -227,7 +232,7 @@ def register_tools(app: Any, session: Any, settings: Settings, state: ServerStat
         data = session.connectapi(p, **kwargs)
         data = resolve(data, jq_path)
         return pick_fields(data, fields)
-    add(garmin_raw_get)
+    add(garmin_raw_get, keep_uuids=lambda kw: any(w in str(kw.get("path", "")).lower() for w in ("uuid", "snapshot", "gear")))
 
     # ---- garmin_endpoint_catalog ------------------------------------------
     def garmin_endpoint_catalog(search: str | None = None) -> Any:
@@ -239,7 +244,7 @@ def register_tools(app: Any, session: Any, settings: Settings, state: ServerStat
             s = search.lower()
             entries = [e for e in entries if s in json.dumps(e).lower()]
         return {"count": len(entries), "verified": sum(1 for e in entries if e["verified"]), "endpoints": entries}
-    add(garmin_endpoint_catalog)
+    add(garmin_endpoint_catalog, compact=False)
 
     # ---- garmin_activity_timeseries --------------------------------------
     def garmin_activity_timeseries(activity_id: str, metrics: str = "directHeartRate,directSpeed,directPower",
@@ -322,6 +327,7 @@ def register_tools(app: Any, session: Any, settings: Settings, state: ServerStat
             "profiles": list(PROFILES),
             "writes_enabled": state.settings.writes_enabled,
             "redact": state.settings.redact,
+            "compact": state.settings.compact,
             "max_bytes": state.settings.max_bytes,
             "library_methods": state.total_methods,
             "library_read_methods": state.read_methods,
@@ -343,7 +349,7 @@ def register_tools(app: Any, session: Any, settings: Settings, state: ServerStat
             "excluded_count": len(state.excluded),
             "excluded_reasons": _count(state.excluded.values()),
         }
-    add(garmin_coverage)
+    add(garmin_coverage, compact=False)
 
     return names
 

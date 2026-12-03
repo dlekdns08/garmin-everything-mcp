@@ -110,6 +110,10 @@ class Router:
         result = resolve(result, jq_path)
         return pick_fields(result, fields)
 
+    def keeps_uuids(self, method: Any) -> bool:
+        spec = self.specs.get(str(method or "").strip())
+        return spec is not None and registry.uuid_sensitive(spec)
+
     def _unknown(self, name: str) -> str:
         pool = set(self.specs) | set(self.infos)
         close = registry.closest_names(name, pool)
@@ -136,7 +140,7 @@ def register_router(app: Any, router: Router, add: Callable[..., None]) -> list[
         listed top-level keys, `jq_path` picks a sub-tree (a.b[0].c, items[*].value, items[0:5])."""
         return router.call(method, args, fields, jq_path)
 
-    add(garmin_methods)
-    add(garmin_describe)
-    add(garmin_call)
+    add(garmin_methods, compact=False)
+    add(garmin_describe, compact=False)
+    add(garmin_call, keep_uuids=lambda kw: router.keeps_uuids(kw.get("method")))
     return list(ROUTER_TOOLS)

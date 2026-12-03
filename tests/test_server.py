@@ -113,3 +113,31 @@ def test_settings_from_env():
     assert s.enabled_tools == {"a", "b"} and s.groups == {"sleep"}
     with pytest.raises(ValueError):
         Settings.from_env({"GARMIN_EVERYTHING_PROFILE": "bogus"})
+
+
+async def test_compaction_applies_to_tools_and_can_be_disabled(built, fake_garmin, session):
+    fake_garmin.get_last_activity = lambda: {"activityId": 42, "userRoles": ["x"], "activityUUID": "u", "distance": 1234.56789,
+                                             "beginTimestamp": 1700000000000.0, "privacy": {"typeKey": "p"}, "deviceId": None}
+    app, _ = built()
+    out = await call(app, "get_last_activity")
+    assert out == {"activityId": 42, "distance": 1234.568, "beginTimestamp": 1700000000000}
+    app, _ = built(compact=False)
+    out = await call(app, "get_last_activity")
+    assert out["userRoles"] == ["x"] and out["deviceId"] is None and out["distance"] == 1234.56789
+    # UUID-related tools keep their UUIDs (needed as parameters later)
+    cls = type(fake_garmin)
+    cls.get_health_snapshots = lambda self: [{"snapshotUUID": "abc", "activityUUID": "keep-too"}]
+    try:
+        app, _ = build_app(Settings(profile="all"), session, garmin_cls=cls)
+        out = await call(app, "get_health_snapshots")
+        assert out == [{"snapshotUUID": "abc", "activityUUID": "keep-too"}]
+    finally:
+        del cls.get_health_snapshots
+    assert "compact" in await call(app, "garmin_coverage")
+
+
+async def test_raw_get_compaction_keeps_uuids_for_snapshot_paths(built, fake_garmin):
+    fake_garmin.connectapi = lambda path, **kw: {"activityUUID": "u", "v": None, "n": 1.23456}
+    app, _ = built()
+    assert await call(app, "garmin_raw_get", path="/activity-service/x") == {"n": 1.235}
+    assert await call(app, "garmin_raw_get", path="/hsm-service/snapshot/x") == {"activityUUID": "u", "n": 1.235}

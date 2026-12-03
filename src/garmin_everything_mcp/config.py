@@ -24,6 +24,7 @@ class Settings:
     profile: str = DEFAULT_PROFILE
     writes_enabled: bool = False
     redact: bool = True
+    compact: bool = True
     max_bytes: int = DEFAULT_MAX_BYTES
     enabled_tools: set[str] = field(default_factory=set)
     disabled_tools: set[str] = field(default_factory=set)
@@ -47,6 +48,7 @@ class Settings:
             profile=profile,
             writes_enabled=_flag(env.get("GARMIN_EVERYTHING_WRITES"), False),
             redact=_flag(env.get("GARMIN_EVERYTHING_REDACT"), True),
+            compact=_flag(env.get("GARMIN_EVERYTHING_COMPACT"), True),
             max_bytes=max_bytes,
             enabled_tools=_csv(env.get("GARMIN_ENABLED_TOOLS")),
             disabled_tools=_csv(env.get("GARMIN_DISABLED_TOOLS")),

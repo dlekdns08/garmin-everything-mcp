@@ -503,6 +503,15 @@ def validate_args(spec: ToolSpec, args: dict[str, Any]) -> list[str]:
     return problems
 
 
+UUID_SENSITIVE_WORDS = ("uuid", "snapshot", "gear")
+
+
+def uuid_sensitive(spec: ToolSpec | MethodInfo) -> bool:
+    """True when a method's result UUIDs are needed later as parameters (so compaction keeps them)."""
+    lname = spec.name.lower()
+    return any(w in lname for w in UUID_SENSITIVE_WORDS) or any("uuid" in p.name.lower() for p in spec.params)
+
+
 def closest_names(name: str, candidates: list[str] | set[str], n: int = 5) -> list[str]:
     import difflib
 

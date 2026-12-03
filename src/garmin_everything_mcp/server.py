@@ -45,7 +45,8 @@ def make_invoker(session: GarminSession, settings: Settings, execute=None):
 
     def invoke(spec: registry.ToolSpec, kwargs: dict[str, Any]) -> str:
         try:
-            return finalize(execute(spec, kwargs), redact_on=settings.redact, max_bytes=settings.max_bytes)
+            return finalize(execute(spec, kwargs), redact_on=settings.redact, compact_on=settings.compact,
+                            keep_uuids=registry.uuid_sensitive(spec), max_bytes=settings.max_bytes)
         except Exception as exc:  # noqa: BLE001 - tools never crash the server
             return to_json(error_payload(exc, tool=spec.name))
 

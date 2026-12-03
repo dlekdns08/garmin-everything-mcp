@@ -34,6 +34,87 @@ def to_json(obj: Any) -> str:
 
 
 # --------------------------------------------------------------------------
+# Compaction (on by default, GARMIN_EVERYTHING_COMPACT=0 to disable)
+#
+# Applied silently before the size budget. Documented behaviour:
+#   * keys whose value is None / "" / [] / {} are dropped (recursively; a dict
+#     that becomes empty is dropped from its parent too). List *items* are never
+#     removed, so [timestamp, null] series pairs keep their alignment.
+#   * known noise keys are dropped (account plumbing, avatars, dive info, ...).
+#   * keys ending in "UUID" are dropped unless the tool is UUID-related
+#     (health snapshots, gear), where the UUID is needed as a parameter later.
+#   * floats are rounded to 3 decimals; integral floats >= 1e9 (epoch seconds
+#     or milliseconds) become ints. Ints and strings are untouched.
+# --------------------------------------------------------------------------
+
+NOISE_KEYS: frozenset[str] = frozenset({
+    "userRoles", "userProfilePK", "userProfilePk", "userId", "ownerId",
+    "ownerProfileImageUrlSmall", "ownerProfileImageUrlMedium", "ownerProfileImageUrlLarge",
+    "activityUUID", "summarizedDiveInfo", "privacy", "manufacturer",
+})
+NOISE_PREFIXES: tuple[str, ...] = ("profileImageUrl",)
+UUID_SUFFIX = "UUID"
+FLOAT_DECIMALS = 3
+EPOCH_THRESHOLD = 1e9
+_EMPTY: tuple[Any, ...] = (None, "", [], {})
+
+
+def is_noise_key(key: str, keep_uuids: bool = False) -> bool:
+    if key in NOISE_KEYS:
+        return not (keep_uuids and key.endswith(UUID_SUFFIX))
+    if key.startswith(NOISE_PREFIXES):
+        return True
+    return key.endswith(UUID_SUFFIX) and not keep_uuids
+
+
+def compact_number(v: float) -> int | float:
+    if v.is_integer() and abs(v) >= EPOCH_THRESHOLD:
+        return int(v)
+    return round(v, FLOAT_DECIMALS)
+
+
+def _compact(obj: Any, keep_uuids: bool) -> Any:
+    if isinstance(obj, dict):
+        out: dict[Any, Any] = {}
+        for k, v in obj.items():
+            if isinstance(k, str) and is_noise_key(k, keep_uuids):
+                continue
+            cv = _compact(v, keep_uuids)
+            if cv is None or cv == "" or (isinstance(cv, (list, dict)) and not cv):
+                continue
+            out[k] = cv
+        return out
+    if isinstance(obj, list):
+        return [_compact(v, keep_uuids) for v in obj]
+    if isinstance(obj, float):
+        return compact_number(obj)
+    return obj
+
+
+def compact(obj: Any, *, keep_uuids: bool = False) -> Any:
+    """Return a compacted copy of ``obj`` (see module notes). Input untouched.
+
+    If everything was dropped (e.g. ``{"result": None}``) the original structure
+    is returned with only the number rounding applied, so a tool never answers
+    with a bare ``{}`` when the library returned something.
+    """
+    out = _compact(obj, keep_uuids)
+    if isinstance(out, (dict, list)) and not out and obj:
+        return _round_only(obj)
+    return out
+
+
+def _round_only(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _round_only(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_round_only(v) for v in obj]
+    if isinstance(obj, float):
+        return compact_number(obj)
+    return obj
+
+
+# --------------------------------------------------------------------------
 # Size budget
 # --------------------------------------------------------------------------
 
@@ -100,12 +181,15 @@ def budget(obj: Any, max_bytes: int = DEFAULT_MAX_BYTES) -> str:
     return text
 
 
-def finalize(obj: Any, *, redact_on: bool = True, max_bytes: int = DEFAULT_MAX_BYTES) -> str:
-    """The common tail of every tool: redact, then serialise within the size budget."""
+def finalize(obj: Any, *, redact_on: bool = True, compact_on: bool = True, keep_uuids: bool = False,
+             max_bytes: int = DEFAULT_MAX_BYTES) -> str:
+    """The common tail of every tool: redact, compact, then serialise within the size budget."""
     if not isinstance(obj, (dict, list)):
         obj = {"result": obj}
     if redact_on:
         obj = redact(obj)
+    if compact_on:
+        obj = compact(obj, keep_uuids=keep_uuids)
     return budget(obj, max_bytes)
 
 
