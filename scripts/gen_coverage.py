@@ -76,8 +76,10 @@ def render(c: dict) -> str:
         f"- Library: `garminconnect=={c['version']}`, {n} public methods ({c['read']} read, {c['write']} write).",
         f"- `garmin_mcp` wraps {c['wrapped_total']} client calls, {c['wrapped_in_lib']} of which are `Garmin` methods in this version; "
         f"together with tool names that shadow library methods it covers {covered} of {n}.",
-        f"- Profile `extras` (default): {len(c['sel']['extras'])} read tools that garmin_mcp does not provide.",
-        f"- Profile `all`: {len(c['sel']['all'])} read tools (every read method, duplicates garmin_mcp names).",
+        f"- Profile `compact` (default): no flat tools; all {len(c['sel']['all'])} read methods (and the write methods with "
+        f"`GARMIN_EVERYTHING_WRITES=1`) are reachable through `garmin_call`, found via `garmin_methods` / `garmin_describe`.",
+        f"- Profile `extras`: {len(c['sel']['extras'])} flat read tools that garmin_mcp does not provide.",
+        f"- Profile `all`: {len(c['sel']['all'])} flat read tools (every read method, duplicates garmin_mcp names).",
         f"- Profile `full`: {len(c['sel']['full'])} tools including {len(c['sel']['full']) - len(c['sel']['all'])} write methods (needs `GARMIN_EVERYTHING_WRITES=1`).",
         f"- Skipped on purpose: {sum(1 for r in rows if r['skip'])} (session/raw/clock helpers; bytes methods are wrapped by overrides).",
         "",
